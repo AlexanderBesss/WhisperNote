@@ -8,6 +8,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using WinForms = System.Windows.Forms;
 
 namespace WhisperNote.Services;
@@ -19,6 +20,25 @@ public sealed class TrayIconService : IDisposable
     const string ActiveIconResourceName = "WhisperNote.TrayIcon.ico";
     const string IdleIconResourceName = "WhisperNote.TrayIconIdle.ico";
 
+    const int WH_MOUSE_LL = 14;
+    const int WM_LBUTTONDOWN = 0x0201;
+    const int WM_MBUTTONDOWN = 0x0207;
+    const int WM_RBUTTONDOWN = 0x0204;
+    const int WM_XBUTTONDOWN = 0x020B;
+
+    delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSLLHOOKSTRUCT
+    {
+        public int x;
+        public int y;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
     const int BlinkStepMs = 50;
     const int BlinkHalfCycleSteps = 14;
     const double BlinkMinOpacity = 0.2;
@@ -28,9 +48,15 @@ public sealed class TrayIconService : IDisposable
     readonly Icon _idleIcon;
     readonly List<Icon> _blinkFrames = new();
     readonly WinForms.Timer _blinkTimer;
+    readonly HookProc _mouseHookCallback;
+    IntPtr _mouseHook;
+    Rect? _menuBounds;
+    DateTime? _outsideClickClosedAt;
     bool _blinking;
     int _blinkFrame;
     ContextMenu? _menu;
+    MenuItem? _menuOpenItem;
+    MenuItem? _menuExitItem;
 
     public event EventHandler? RestoreRequested;
     public event EventHandler? ExitRequested;
@@ -39,6 +65,7 @@ public sealed class TrayIconService : IDisposable
     {
         _activeIcon = LoadIcon(ActiveIconResourceName);
         _idleIcon = LoadIcon(IdleIconResourceName);
+        _mouseHookCallback = MouseHookCallback;
 
         _notifyIcon = new WinForms.NotifyIcon
         {
@@ -51,7 +78,18 @@ public sealed class TrayIconService : IDisposable
             if (e.Button == WinForms.MouseButtons.Left)
                 RestoreRequested?.Invoke(this, EventArgs.Empty);
             else if (e.Button == WinForms.MouseButtons.Right)
+            {
+                // A right press on the icon first closes an open menu through the
+                // outside-click hook; that press's release must not reopen it.
+                if (_outsideClickClosedAt is { } closedAt
+                    && (DateTime.UtcNow - closedAt).TotalSeconds < 1.0)
+                {
+                    _outsideClickClosedAt = null;
+                    return;
+                }
+                _outsideClickClosedAt = null;
                 ShowMenu();
+            }
         };
 
         _blinkTimer = new WinForms.Timer { Interval = BlinkStepMs };
@@ -64,9 +102,95 @@ public sealed class TrayIconService : IDisposable
 
     void ShowMenu()
     {
+        if (_menu != null && _menu.IsOpen)
+        {
+            CloseMenu();
+            return;
+        }
         _menu ??= BuildMenu();
         _menu.IsOpen = true;
+        InstallMouseHook();
+        Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Render, CaptureMenuBounds);
     }
+
+    void CloseMenu()
+    {
+        if (_menu?.IsOpen == true)
+            _menu.IsOpen = false;
+        UninstallMouseHook();
+    }
+
+    void CaptureMenuBounds()
+    {
+        _menuBounds = null;
+        if (_menu?.IsOpen != true
+            || _menuOpenItem is not UIElement open || _menuExitItem is not UIElement exit
+            || open.RenderSize.IsEmpty || exit.RenderSize.IsEmpty)
+            return;
+
+        var dpi = VisualTreeHelper.GetDpi(open);
+        var openTop = open.PointToScreen(new System.Windows.Point(0, 0));
+        var exitTop = exit.PointToScreen(new System.Windows.Point(0, 0));
+        var left = Math.Min(openTop.X, exitTop.X);
+        var top = Math.Min(openTop.Y, exitTop.Y);
+        var right = Math.Max(openTop.X + open.RenderSize.Width, exitTop.X + exit.RenderSize.Width);
+        var bottom = Math.Max(openTop.Y + open.RenderSize.Height, exitTop.Y + exit.RenderSize.Height);
+        // The menu Border's padding around the items.
+        var pad = 4 * Math.Max(dpi.DpiScaleX, dpi.DpiScaleY);
+        _menuBounds = new Rect(
+            left * dpi.DpiScaleX - pad,
+            top * dpi.DpiScaleY - pad,
+            (right - left) * dpi.DpiScaleX + pad * 2,
+            (bottom - top) * dpi.DpiScaleY + pad * 2);
+    }
+
+    void InstallMouseHook()
+    {
+        if (_mouseHook != IntPtr.Zero)
+            return;
+        _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseHookCallback, IntPtr.Zero, 0);
+        if (_mouseHook == IntPtr.Zero)
+            Logger.Error($"Tray menu mouse hook install failed: {Marshal.GetLastWin32Error()}");
+    }
+
+    void UninstallMouseHook()
+    {
+        _menuBounds = null;
+        if (_mouseHook != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(_mouseHook);
+            _mouseHook = IntPtr.Zero;
+        }
+    }
+
+    IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        var hook = _mouseHook;
+        if (nCode >= 0 && _menu?.IsOpen == true && _menuBounds is Rect bounds)
+        {
+            var message = (int)wParam;
+            if (message is WM_LBUTTONDOWN or WM_MBUTTONDOWN or WM_RBUTTONDOWN or WM_XBUTTONDOWN)
+            {
+                var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                if (!bounds.Contains(new System.Windows.Point(hookStruct.x, hookStruct.y)))
+                {
+                    _outsideClickClosedAt = DateTime.UtcNow;
+                    CloseMenu();
+                }
+            }
+        }
+        return CallNextHookEx(hook, nCode, wParam, lParam);
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
     ContextMenu BuildMenu()
     {
@@ -77,16 +201,27 @@ public sealed class TrayIconService : IDisposable
             Style = resources["TrayContextMenu"] as Style,
             Placement = PlacementMode.MousePoint
         };
+        menu.Closed += (_, _) => UninstallMouseHook();
 
         var itemStyle = resources["TrayMenuItem"] as Style;
         var openItem = new MenuItem { Header = "Open WhisperNote", Style = itemStyle };
-        openItem.Click += (_, _) => RestoreRequested?.Invoke(this, EventArgs.Empty);
+        openItem.Click += (_, _) =>
+        {
+            CloseMenu();
+            RestoreRequested?.Invoke(this, EventArgs.Empty);
+        };
         var exitItem = new MenuItem { Header = "Exit", Style = itemStyle };
-        exitItem.Click += (_, _) => ExitRequested?.Invoke(this, EventArgs.Empty);
+        exitItem.Click += (_, _) =>
+        {
+            CloseMenu();
+            ExitRequested?.Invoke(this, EventArgs.Empty);
+        };
 
         menu.Items.Add(openItem);
         menu.Items.Add(new Separator { Style = resources["TrayMenuSeparator"] as Style });
         menu.Items.Add(exitItem);
+        _menuOpenItem = openItem;
+        _menuExitItem = exitItem;
         return menu;
     }
 
@@ -234,6 +369,7 @@ public sealed class TrayIconService : IDisposable
     {
         StopBlinking();
         _blinkTimer.Dispose();
+        UninstallMouseHook();
         if (_menu != null)
             _menu.IsOpen = false;
         _notifyIcon.Visible = false;
